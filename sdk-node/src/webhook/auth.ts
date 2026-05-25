@@ -23,8 +23,6 @@
  */
 
 import type {
-  AuthConfidence,
-  AuthVerdict,
   DkimSignature,
   EmailAuth,
   ValidateEmailAuthResult,
@@ -44,6 +42,175 @@ import type {
  * security, domain owners should use 2048+ bit keys where possible.
  */
 const MIN_SECURE_KEY_BITS = 1024;
+
+function checkWeakDkimKeys(auth: EmailAuth, reasons: string[]): boolean {
+  const weakKeySignatures = auth.dkimSignatures.filter(
+    (sig: DkimSignature) =>
+      sig.keyBits != null && sig.keyBits < MIN_SECURE_KEY_BITS,
+  );
+  if (weakKeySignatures.length > 0) {
+    for (const sig of weakKeySignatures) {
+      reasons.push(
+        `Weak DKIM key (${sig.keyBits} bits) for ${sig.domain} - minimum ${MIN_SECURE_KEY_BITS} bits recommended`,
+      );
+    }
+    return true;
+  }
+  return false;
+}
+
+function handleDmarcPass(
+  auth: EmailAuth,
+  reasons: string[],
+  hasWeakKeys: boolean,
+): ValidateEmailAuthResult {
+  // Find aligned DKIM signatures to include domain names in reasons.
+  // If dmarcDkimAligned is true but no signatures match (e.g., signature
+  // details weren't fully populated in the webhook), we fall through to
+  // the fallback below - still "legit" since the server verified alignment.
+  const alignedSigs = auth.dkimSignatures.filter(
+    (sig: DkimSignature) => sig.result === "pass" && sig.aligned,
+  );
+
+  // DMARC pass with DKIM alignment = highest confidence
+  if (auth.dmarcDkimAligned && alignedSigs.length > 0) {
+    const domains = alignedSigs
+      .map((sig: DkimSignature) => sig.domain)
+      .join(", ");
+    reasons.unshift(`DMARC passed with DKIM alignment (${domains})`);
+    return {
+      verdict: "legit",
+      confidence: hasWeakKeys ? "medium" : "high",
+      reasons,
+    };
+  }
+
+  // DMARC pass with SPF alignment only = medium confidence
+  if (auth.dmarcSpfAligned && auth.spf === "pass") {
+    reasons.unshift("DMARC passed with SPF alignment");
+    reasons.push(
+      "No aligned DKIM signature (SPF can break through forwarding)",
+    );
+    return {
+      verdict: "legit",
+      confidence: "medium",
+      reasons,
+    };
+  }
+
+  // DMARC passed but alignment details aren't available in the data.
+  // Trust the server's DMARC verdict - verification happened server-side.
+  reasons.unshift("DMARC passed");
+  return {
+    verdict: "legit",
+    confidence: "medium",
+    reasons,
+  };
+}
+
+function handleDmarcFail(
+  auth: EmailAuth,
+  reasons: string[],
+): ValidateEmailAuthResult {
+  // Check domain policy
+  if (auth.dmarcPolicy === "reject") {
+    reasons.unshift("DMARC failed and domain has reject policy");
+    reasons.push(
+      "The sender's domain explicitly rejects emails that fail authentication",
+    );
+    return {
+      verdict: "suspicious",
+      confidence: "high",
+      reasons,
+    };
+  }
+
+  if (auth.dmarcPolicy === "quarantine") {
+    reasons.unshift("DMARC failed and domain has quarantine policy");
+    reasons.push("The sender's domain marks failing emails as suspicious");
+    return {
+      verdict: "suspicious",
+      confidence: "high",
+      reasons,
+    };
+  }
+
+  // DMARC failed but policy is 'none' (monitoring mode)
+  reasons.unshift("DMARC failed (domain is in monitoring mode)");
+
+  // Check if SPF explicitly failed
+  if (auth.spf === "fail") {
+    reasons.push("SPF failed - sending IP not authorized");
+    return {
+      verdict: "suspicious",
+      confidence: "medium",
+      reasons,
+    };
+  }
+
+  return {
+    verdict: "suspicious",
+    confidence: "low",
+    reasons,
+  };
+}
+
+function handleDmarcNone(
+  auth: EmailAuth,
+  reasons: string[],
+): ValidateEmailAuthResult {
+  // No DMARC but check for other indicators
+  if (auth.spf === "fail") {
+    reasons.push("No DMARC record for sender domain");
+    reasons.push("SPF failed - sending IP not authorized");
+    return {
+      verdict: "suspicious",
+      confidence: "medium",
+      reasons,
+    };
+  }
+
+  // Check for any passing DKIM signatures (even if not aligned for DMARC)
+  const passingDkim = auth.dkimSignatures.filter(
+    (sig: DkimSignature) => sig.result === "pass",
+  );
+  if (passingDkim.length > 0) {
+    const domains = passingDkim
+      .map((sig: DkimSignature) => sig.domain)
+      .join(", ");
+    reasons.push("No DMARC record for sender domain");
+    reasons.push(`DKIM verified for: ${domains}`);
+    if (auth.spf === "pass") {
+      reasons.push("SPF passed");
+    }
+    return {
+      verdict: "unknown",
+      confidence: "low",
+      reasons,
+    };
+  }
+
+  // No DMARC, no DKIM, but SPF passed
+  if (auth.spf === "pass") {
+    reasons.push("No DMARC record for sender domain");
+    reasons.push("No DKIM signatures present");
+    reasons.push("SPF passed (but SPF alone is weak authentication)");
+    return {
+      verdict: "unknown",
+      confidence: "low",
+      reasons,
+    };
+  }
+
+  // No DMARC, no DKIM, no SPF pass
+  reasons.push("No DMARC record for sender domain");
+  reasons.push("No valid authentication found");
+  return {
+    verdict: "unknown",
+    confidence: "low",
+    reasons,
+  };
+}
 
 /**
  * Validate email authentication and compute a verdict.
@@ -106,8 +273,6 @@ const MIN_SECURE_KEY_BITS = 1024;
  */
 export function validateEmailAuth(auth: EmailAuth): ValidateEmailAuthResult {
   const reasons: string[] = [];
-  let verdict: AuthVerdict;
-  let confidence: AuthConfidence;
 
   // Check for temporary/permanent errors first
   if (auth.dmarc === "temperror" || auth.dmarc === "permerror") {
@@ -126,166 +291,27 @@ export function validateEmailAuth(auth: EmailAuth): ValidateEmailAuthResult {
   }
 
   // Check for weak DKIM keys (< 1024 bits)
-  const weakKeySignatures = auth.dkimSignatures.filter(
-    (sig: DkimSignature) =>
-      sig.keyBits != null && sig.keyBits < MIN_SECURE_KEY_BITS,
-  );
-  if (weakKeySignatures.length > 0) {
-    for (const sig of weakKeySignatures) {
-      reasons.push(
-        `Weak DKIM key (${sig.keyBits} bits) for ${sig.domain} - minimum ${MIN_SECURE_KEY_BITS} bits recommended`,
-      );
-    }
-  }
+  const hasWeakKeys = checkWeakDkimKeys(auth, reasons);
 
   // DMARC passed
   if (auth.dmarc === "pass") {
-    // Find aligned DKIM signatures to include domain names in reasons.
-    // If dmarcDkimAligned is true but no signatures match (e.g., signature
-    // details weren't fully populated in the webhook), we fall through to
-    // the fallback below - still "legit" since the server verified alignment.
-    const alignedSigs = auth.dkimSignatures.filter(
-      (sig: DkimSignature) => sig.result === "pass" && sig.aligned,
-    );
-
-    // DMARC pass with DKIM alignment = highest confidence
-    if (auth.dmarcDkimAligned && alignedSigs.length > 0) {
-      const domains = alignedSigs
-        .map((sig: DkimSignature) => sig.domain)
-        .join(", ");
-      reasons.unshift(`DMARC passed with DKIM alignment (${domains})`);
-      verdict = "legit";
-      confidence = weakKeySignatures.length > 0 ? "medium" : "high";
-      return { verdict, confidence, reasons };
-    }
-
-    // DMARC pass with SPF alignment only = medium confidence
-    if (auth.dmarcSpfAligned && auth.spf === "pass") {
-      reasons.unshift("DMARC passed with SPF alignment");
-      reasons.push(
-        "No aligned DKIM signature (SPF can break through forwarding)",
-      );
-      return {
-        verdict: "legit",
-        confidence: "medium",
-        reasons,
-      };
-    }
-
-    // DMARC passed but alignment details aren't available in the data.
-    // Trust the server's DMARC verdict - verification happened server-side.
-    reasons.unshift("DMARC passed");
-    return {
-      verdict: "legit",
-      confidence: "medium",
-      reasons,
-    };
+    return handleDmarcPass(auth, reasons, hasWeakKeys);
   }
 
   // DMARC failed
   if (auth.dmarc === "fail") {
-    // Check domain policy
-    if (auth.dmarcPolicy === "reject") {
-      reasons.unshift("DMARC failed and domain has reject policy");
-      reasons.push(
-        "The sender's domain explicitly rejects emails that fail authentication",
-      );
-      return {
-        verdict: "suspicious",
-        confidence: "high",
-        reasons,
-      };
-    }
-
-    if (auth.dmarcPolicy === "quarantine") {
-      reasons.unshift("DMARC failed and domain has quarantine policy");
-      reasons.push("The sender's domain marks failing emails as suspicious");
-      return {
-        verdict: "suspicious",
-        confidence: "high",
-        reasons,
-      };
-    }
-
-    // DMARC failed but policy is 'none' (monitoring mode)
-    reasons.unshift("DMARC failed (domain is in monitoring mode)");
-
-    // Check if SPF explicitly failed
-    if (auth.spf === "fail") {
-      reasons.push("SPF failed - sending IP not authorized");
-      return {
-        verdict: "suspicious",
-        confidence: "medium",
-        reasons,
-      };
-    }
-
-    return {
-      verdict: "suspicious",
-      confidence: "low",
-      reasons,
-    };
+    return handleDmarcFail(auth, reasons);
   }
 
   // DMARC is 'none' (no record found)
   if (auth.dmarc === "none") {
-    // No DMARC but check for other indicators
-    if (auth.spf === "fail") {
-      reasons.push("No DMARC record for sender domain");
-      reasons.push("SPF failed - sending IP not authorized");
-      return {
-        verdict: "suspicious",
-        confidence: "medium",
-        reasons,
-      };
-    }
-
-    // Check for any passing DKIM signatures (even if not aligned for DMARC)
-    const passingDkim = auth.dkimSignatures.filter(
-      (sig: DkimSignature) => sig.result === "pass",
-    );
-    if (passingDkim.length > 0) {
-      const domains = passingDkim
-        .map((sig: DkimSignature) => sig.domain)
-        .join(", ");
-      reasons.push("No DMARC record for sender domain");
-      reasons.push(`DKIM verified for: ${domains}`);
-      if (auth.spf === "pass") {
-        reasons.push("SPF passed");
-      }
-      return {
-        verdict: "unknown",
-        confidence: "low",
-        reasons,
-      };
-    }
-
-    // No DMARC, no DKIM, but SPF passed
-    if (auth.spf === "pass") {
-      reasons.push("No DMARC record for sender domain");
-      reasons.push("No DKIM signatures present");
-      reasons.push("SPF passed (but SPF alone is weak authentication)");
-      return {
-        verdict: "unknown",
-        confidence: "low",
-        reasons,
-      };
-    }
-
-    // No DMARC, no DKIM, no SPF pass
-    reasons.push("No DMARC record for sender domain");
-    reasons.push("No valid authentication found");
-    return {
-      verdict: "unknown",
-      confidence: "low",
-      reasons,
-    };
+    return handleDmarcNone(auth, reasons);
   }
 
   // Fallback for any unhandled cases
   return {
     verdict: "unknown",
     confidence: "low",
-    reasons: ["Unable to determine email authenticity"],
+    reasons: [...reasons, "Unable to determine email authenticity"],
   };
 }
