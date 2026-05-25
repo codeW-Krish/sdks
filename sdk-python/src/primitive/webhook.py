@@ -738,6 +738,111 @@ def verify_raw_email_download(
     return buffer
 
 
+def _check_weak_keys(
+    auth: EmailAuth, min_secure_key_bits: int, reasons: list[str]
+) -> bool:
+    weak_key_signatures = [
+        sig
+        for sig in auth.dkim_signatures
+        if sig.key_bits is not None and sig.key_bits < min_secure_key_bits
+    ]
+    for sig in weak_key_signatures:
+        reasons.append(
+            f"Weak DKIM key ({sig.key_bits} bits) for {sig.domain} - "
+            f"minimum {min_secure_key_bits} bits recommended"
+        )
+    return bool(weak_key_signatures)
+
+
+def _evaluate_dmarc_pass(
+    auth: EmailAuth, spf: Any, has_weak_keys: bool, reasons: list[str]
+) -> ValidateEmailAuthResult:
+    aligned_sigs = [
+        sig
+        for sig in auth.dkim_signatures
+        if _enum_value(sig.result) == "pass" and sig.aligned
+    ]
+    if auth.dmarc_dkim_aligned and aligned_sigs:
+        domains = ", ".join(sig.domain for sig in aligned_sigs)
+        reasons.insert(0, f"DMARC passed with DKIM alignment ({domains})")
+        return ValidateEmailAuthResult(
+            verdict=AuthVerdict.LEGIT,
+            confidence="medium" if has_weak_keys else "high",
+            reasons=reasons,
+        )
+    if auth.dmarc_spf_aligned and spf == "pass":
+        reasons.insert(0, "DMARC passed with SPF alignment")
+        reasons.append("No aligned DKIM signature (SPF can break through forwarding)")
+        return ValidateEmailAuthResult(
+            verdict=AuthVerdict.LEGIT,
+            confidence="medium",
+            reasons=reasons,
+        )
+    reasons.insert(0, "DMARC passed")
+    return ValidateEmailAuthResult(
+        verdict=AuthVerdict.LEGIT,
+        confidence="medium",
+        reasons=reasons,
+    )
+
+
+def _evaluate_dmarc_fail(
+    dmarc_policy: Any, spf: Any, reasons: list[str]
+) -> ValidateEmailAuthResult:
+    if dmarc_policy == "reject":
+        reasons.insert(0, "DMARC failed and domain has reject policy")
+        reasons.append(
+            "The sender's domain explicitly rejects emails that fail authentication"
+        )
+        return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "high", reasons)
+    if dmarc_policy == "quarantine":
+        reasons.insert(0, "DMARC failed and domain has quarantine policy")
+        reasons.append("The sender's domain marks failing emails as suspicious")
+        return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "high", reasons)
+    reasons.insert(0, "DMARC failed (domain is in monitoring mode)")
+    if spf == "fail":
+        reasons.append("SPF failed - sending IP not authorized")
+        return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "medium", reasons)
+    return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "low", reasons)
+
+
+def _evaluate_dmarc_none(
+    auth: EmailAuth, spf: Any, reasons: list[str]
+) -> ValidateEmailAuthResult:
+    if spf == "fail":
+        reasons.extend(
+            [
+                "No DMARC record for sender domain",
+                "SPF failed - sending IP not authorized",
+            ]
+        )
+        return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "medium", reasons)
+    passing_dkim = [
+        sig for sig in auth.dkim_signatures if _enum_value(sig.result) == "pass"
+    ]
+    if passing_dkim:
+        reasons.append("No DMARC record for sender domain")
+        reasons.append(
+            f"DKIM verified for: {', '.join(sig.domain for sig in passing_dkim)}"
+        )
+        if spf == "pass":
+            reasons.append("SPF passed")
+        return ValidateEmailAuthResult(AuthVerdict.UNKNOWN, "low", reasons)
+    if spf == "pass":
+        reasons.extend(
+            [
+                "No DMARC record for sender domain",
+                "No DKIM signatures present",
+                "SPF passed (but SPF alone is weak authentication)",
+            ]
+        )
+        return ValidateEmailAuthResult(AuthVerdict.UNKNOWN, "low", reasons)
+    reasons.extend(
+        ["No DMARC record for sender domain", "No valid authentication found"]
+    )
+    return ValidateEmailAuthResult(AuthVerdict.UNKNOWN, "low", reasons)
+
+
 def validate_email_auth(
     auth: EmailAuth | Mapping[str, Any],
 ) -> ValidateEmailAuthResult:
@@ -766,98 +871,16 @@ def validate_email_auth(
     if spf in {"temperror", "permerror"}:
         reasons.append(f"SPF verification error ({spf})")
 
-    weak_key_signatures = [
-        sig
-        for sig in auth.dkim_signatures
-        if sig.key_bits is not None and sig.key_bits < min_secure_key_bits
-    ]
-    for sig in weak_key_signatures:
-        reasons.append(
-            f"Weak DKIM key ({sig.key_bits} bits) for {sig.domain} - "
-            f"minimum {min_secure_key_bits} bits recommended"
-        )
+    has_weak_keys = _check_weak_keys(auth, min_secure_key_bits, reasons)
 
     if dmarc == "pass":
-        aligned_sigs = [
-            sig
-            for sig in auth.dkim_signatures
-            if _enum_value(sig.result) == "pass" and sig.aligned
-        ]
-        if auth.dmarc_dkim_aligned and aligned_sigs:
-            domains = ", ".join(sig.domain for sig in aligned_sigs)
-            reasons.insert(0, f"DMARC passed with DKIM alignment ({domains})")
-            return ValidateEmailAuthResult(
-                verdict=AuthVerdict.LEGIT,
-                confidence="medium" if weak_key_signatures else "high",
-                reasons=reasons,
-            )
-        if auth.dmarc_spf_aligned and spf == "pass":
-            reasons.insert(0, "DMARC passed with SPF alignment")
-            reasons.append(
-                "No aligned DKIM signature (SPF can break through forwarding)"
-            )
-            return ValidateEmailAuthResult(
-                verdict=AuthVerdict.LEGIT,
-                confidence="medium",
-                reasons=reasons,
-            )
-        reasons.insert(0, "DMARC passed")
-        return ValidateEmailAuthResult(
-            verdict=AuthVerdict.LEGIT,
-            confidence="medium",
-            reasons=reasons,
-        )
+        return _evaluate_dmarc_pass(auth, spf, has_weak_keys, reasons)
 
     if dmarc == "fail":
-        if dmarc_policy == "reject":
-            reasons.insert(0, "DMARC failed and domain has reject policy")
-            reasons.append(
-                "The sender's domain explicitly rejects emails that fail authentication"
-            )
-            return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "high", reasons)
-        if dmarc_policy == "quarantine":
-            reasons.insert(0, "DMARC failed and domain has quarantine policy")
-            reasons.append("The sender's domain marks failing emails as suspicious")
-            return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "high", reasons)
-        reasons.insert(0, "DMARC failed (domain is in monitoring mode)")
-        if spf == "fail":
-            reasons.append("SPF failed - sending IP not authorized")
-            return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "medium", reasons)
-        return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "low", reasons)
+        return _evaluate_dmarc_fail(dmarc_policy, spf, reasons)
 
     if dmarc == "none":
-        if spf == "fail":
-            reasons.extend(
-                [
-                    "No DMARC record for sender domain",
-                    "SPF failed - sending IP not authorized",
-                ]
-            )
-            return ValidateEmailAuthResult(AuthVerdict.SUSPICIOUS, "medium", reasons)
-        passing_dkim = [
-            sig for sig in auth.dkim_signatures if _enum_value(sig.result) == "pass"
-        ]
-        if passing_dkim:
-            reasons.append("No DMARC record for sender domain")
-            reasons.append(
-                f"DKIM verified for: {', '.join(sig.domain for sig in passing_dkim)}"
-            )
-            if spf == "pass":
-                reasons.append("SPF passed")
-            return ValidateEmailAuthResult(AuthVerdict.UNKNOWN, "low", reasons)
-        if spf == "pass":
-            reasons.extend(
-                [
-                    "No DMARC record for sender domain",
-                    "No DKIM signatures present",
-                    "SPF passed (but SPF alone is weak authentication)",
-                ]
-            )
-            return ValidateEmailAuthResult(AuthVerdict.UNKNOWN, "low", reasons)
-        reasons.extend(
-            ["No DMARC record for sender domain", "No valid authentication found"]
-        )
-        return ValidateEmailAuthResult(AuthVerdict.UNKNOWN, "low", reasons)
+        return _evaluate_dmarc_none(auth, spf, reasons)
 
     return ValidateEmailAuthResult(
         verdict=AuthVerdict.UNKNOWN,
