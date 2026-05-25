@@ -55,8 +55,12 @@ class SignResult(TypedDict):
     v1: str
 
 
-def buffer_to_string(buffer: bytes, label: str) -> str:
+def buffer_to_string(buffer: bytes | bytearray | memoryview | str, label: str) -> str:
+    if isinstance(buffer, str):
+        return buffer
     try:
+        if isinstance(buffer, memoryview):
+            buffer = buffer.tobytes()
         return buffer.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
         raise WebhookPayloadError(
