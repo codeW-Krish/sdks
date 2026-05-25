@@ -452,75 +452,87 @@ func ValidateEmailAuth(input any) (ValidateEmailAuthResult, error) {
 		reasons = append(reasons, fmt.Sprintf("SPF verification error (%s)", auth.SPF))
 	}
 	if auth.DMARC == DmarcResultPass {
-		aligned := []string{}
-		for _, sig := range auth.DKIMSignatures {
-			if sig.Result == DkimResultPass && sig.Aligned {
-				aligned = append(aligned, sig.Domain)
-			}
-		}
-		if auth.DMARCDkimAligned != nil && *auth.DMARCDkimAligned && len(aligned) > 0 {
-			reasons = append([]string{fmt.Sprintf("DMARC passed with DKIM alignment (%s)", strings.Join(aligned, ", "))}, reasons...)
-			confidence := AuthConfidenceHigh
-			if len(weakKeySignatures) > 0 {
-				confidence = AuthConfidenceMedium
-			}
-			return ValidateEmailAuthResult{Verdict: AuthVerdictLegit, Confidence: confidence, Reasons: reasons}, nil
-		}
-		if auth.DMARCSpfAligned != nil && *auth.DMARCSpfAligned && auth.SPF == SpfResultPass {
-			reasons = append([]string{"DMARC passed with SPF alignment"}, reasons...)
-			reasons = append(reasons, "No aligned DKIM signature (SPF can break through forwarding)")
-			return ValidateEmailAuthResult{Verdict: AuthVerdictLegit, Confidence: AuthConfidenceMedium, Reasons: reasons}, nil
-		}
-		reasons = append([]string{"DMARC passed"}, reasons...)
-		return ValidateEmailAuthResult{Verdict: AuthVerdictLegit, Confidence: AuthConfidenceMedium, Reasons: reasons}, nil
+		return validateDmarcPass(auth, reasons, weakKeySignatures), nil
 	}
 	if auth.DMARC == DmarcResultFail {
-		policy := ""
-		if auth.DMARCPolicy != nil {
-			policy = string(*auth.DMARCPolicy)
-		}
-		switch policy {
-		case string(DmarcPolicyReject):
-			reasons = append([]string{"DMARC failed and domain has reject policy"}, reasons...)
-			reasons = append(reasons, "The sender's domain explicitly rejects emails that fail authentication")
-			return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceHigh, Reasons: reasons}, nil
-		case string(DmarcPolicyQuarantine):
-			reasons = append([]string{"DMARC failed and domain has quarantine policy"}, reasons...)
-			reasons = append(reasons, "The sender's domain marks failing emails as suspicious")
-			return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceHigh, Reasons: reasons}, nil
-		default:
-			reasons = append([]string{"DMARC failed (domain is in monitoring mode)"}, reasons...)
-			if auth.SPF == SpfResultFail {
-				reasons = append(reasons, "SPF failed - sending IP not authorized")
-				return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceMedium, Reasons: reasons}, nil
-			}
-			return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceLow, Reasons: reasons}, nil
-		}
+		return validateDmarcFail(auth, reasons), nil
 	}
 	if auth.DMARC == DmarcResultNone {
-		if auth.SPF == SpfResultFail {
-			reasons = append(reasons, "No DMARC record for sender domain", "SPF failed - sending IP not authorized")
-			return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceMedium, Reasons: reasons}, nil
-		}
-		passing := []string{}
-		for _, sig := range auth.DKIMSignatures {
-			if sig.Result == DkimResultPass {
-				passing = append(passing, sig.Domain)
-			}
-		}
-		if len(passing) > 0 {
-			reasons = append(reasons, "No DMARC record for sender domain", fmt.Sprintf("DKIM verified for: %s", strings.Join(passing, ", ")))
-			if auth.SPF == SpfResultPass {
-				reasons = append(reasons, "SPF passed")
-			}
-			return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: reasons}, nil
-		}
-		if auth.SPF == SpfResultPass {
-			reasons = append(reasons, "No DMARC record for sender domain", "No DKIM signatures present", "SPF passed (but SPF alone is weak authentication)")
-			return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: reasons}, nil
-		}
-		reasons = append(reasons, "No DMARC record for sender domain", "No valid authentication found")
-		return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: reasons}, nil
+		return validateDmarcNone(auth, reasons), nil
 	}
 	return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: []string{"Unable to determine email authenticity"}}, nil
+}
+
+func validateDmarcPass(auth EmailAuth, reasons []string, weakKeySignatures []DKIMSignature) ValidateEmailAuthResult {
+	aligned := []string{}
+	for _, sig := range auth.DKIMSignatures {
+		if sig.Result == DkimResultPass && sig.Aligned {
+			aligned = append(aligned, sig.Domain)
+		}
+	}
+	if auth.DMARCDkimAligned != nil && *auth.DMARCDkimAligned && len(aligned) > 0 {
+		reasons = append([]string{fmt.Sprintf("DMARC passed with DKIM alignment (%s)", strings.Join(aligned, ", "))}, reasons...)
+		confidence := AuthConfidenceHigh
+		if len(weakKeySignatures) > 0 {
+			confidence = AuthConfidenceMedium
+		}
+		return ValidateEmailAuthResult{Verdict: AuthVerdictLegit, Confidence: confidence, Reasons: reasons}
+	}
+	if auth.DMARCSpfAligned != nil && *auth.DMARCSpfAligned && auth.SPF == SpfResultPass {
+		reasons = append([]string{"DMARC passed with SPF alignment"}, reasons...)
+		reasons = append(reasons, "No aligned DKIM signature (SPF can break through forwarding)")
+		return ValidateEmailAuthResult{Verdict: AuthVerdictLegit, Confidence: AuthConfidenceMedium, Reasons: reasons}
+	}
+	reasons = append([]string{"DMARC passed"}, reasons...)
+	return ValidateEmailAuthResult{Verdict: AuthVerdictLegit, Confidence: AuthConfidenceMedium, Reasons: reasons}
+}
+
+func validateDmarcFail(auth EmailAuth, reasons []string) ValidateEmailAuthResult {
+	policy := ""
+	if auth.DMARCPolicy != nil {
+		policy = string(*auth.DMARCPolicy)
+	}
+	switch policy {
+	case string(DmarcPolicyReject):
+		reasons = append([]string{"DMARC failed and domain has reject policy"}, reasons...)
+		reasons = append(reasons, "The sender's domain explicitly rejects emails that fail authentication")
+		return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceHigh, Reasons: reasons}
+	case string(DmarcPolicyQuarantine):
+		reasons = append([]string{"DMARC failed and domain has quarantine policy"}, reasons...)
+		reasons = append(reasons, "The sender's domain marks failing emails as suspicious")
+		return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceHigh, Reasons: reasons}
+	default:
+		reasons = append([]string{"DMARC failed (domain is in monitoring mode)"}, reasons...)
+		if auth.SPF == SpfResultFail {
+			reasons = append(reasons, "SPF failed - sending IP not authorized")
+			return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceMedium, Reasons: reasons}
+		}
+		return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceLow, Reasons: reasons}
+	}
+}
+
+func validateDmarcNone(auth EmailAuth, reasons []string) ValidateEmailAuthResult {
+	if auth.SPF == SpfResultFail {
+		reasons = append(reasons, "No DMARC record for sender domain", "SPF failed - sending IP not authorized")
+		return ValidateEmailAuthResult{Verdict: AuthVerdictSuspicious, Confidence: AuthConfidenceMedium, Reasons: reasons}
+	}
+	passing := []string{}
+	for _, sig := range auth.DKIMSignatures {
+		if sig.Result == DkimResultPass {
+			passing = append(passing, sig.Domain)
+		}
+	}
+	if len(passing) > 0 {
+		reasons = append(reasons, "No DMARC record for sender domain", fmt.Sprintf("DKIM verified for: %s", strings.Join(passing, ", ")))
+		if auth.SPF == SpfResultPass {
+			reasons = append(reasons, "SPF passed")
+		}
+		return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: reasons}
+	}
+	if auth.SPF == SpfResultPass {
+		reasons = append(reasons, "No DMARC record for sender domain", "No DKIM signatures present", "SPF passed (but SPF alone is weak authentication)")
+		return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: reasons}
+	}
+	reasons = append(reasons, "No DMARC record for sender domain", "No valid authentication found")
+	return ValidateEmailAuthResult{Verdict: AuthVerdictUnknown, Confidence: AuthConfidenceLow, Reasons: reasons}
 }
